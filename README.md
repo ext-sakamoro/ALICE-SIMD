@@ -63,7 +63,7 @@ assert_eq!(branchless_min(3.0, 2.0), 2.0);
 
 // 32-byte aligned buffer for SIMD loads / stores
 let mut buf = AlignedVec::<f32>::new();
-buf.push(1.0);
+assert_eq!(buf.push(1.0), Ok(())); // growth returns CapacityOverflow instead of panicking
 assert_eq!(buf.as_ptr() as usize % 32, 0);
 
 // 64-bit mask
@@ -92,7 +92,7 @@ suite compares them bit for bit.
 
 | Module | Contents |
 |--------|----------|
-| `aligned` | `AlignedVec<T>` — 32-byte aligned vector for SIMD loads / stores |
+| `aligned` | `AlignedVec<T>` — 32-byte aligned vector for SIMD loads / stores; growth returns `CapacityOverflow` instead of panicking |
 | `bitmask` | `BitMask64`, `ComparisonMask`, `SetBitIterator` — 64-bit packed mask with branch-free set / test / blend / iterate |
 | `branchless` | `select_f32`, `branchless_min` / `max` / `clamp` / `abs` / `sign` / `signum`, `is_negative` |
 | `fast_math` | reciprocals, inverse square root, FMA, lerp, `fast_exp`, RMSNorm, softmax, batch helpers, `RECIPROCALS` |

@@ -15,7 +15,7 @@ extern "C" {
 
 // AlignedVec<f32> (5)
 void*    alice_aligned_vec_new();
-void     alice_aligned_vec_push(void* vec, float val);
+int32_t  alice_aligned_vec_push(void* vec, float val); /* 0 ok, -1 null, -2 capacity overflow */
 float    alice_aligned_vec_get(const void* vec, uint32_t idx);
 uint32_t alice_aligned_vec_len(const void* vec);
 void     alice_aligned_vec_destroy(void* vec);
@@ -54,7 +54,7 @@ public:
         return *this;
     }
 
-    void Push(float val) { alice_aligned_vec_push(ptr_, val); }
+    int32_t Push(float val) { return alice_aligned_vec_push(ptr_, val); }
     float Get(uint32_t idx) const { return alice_aligned_vec_get(ptr_, idx); }
     uint32_t Len() const { return alice_aligned_vec_len(ptr_); }
 };

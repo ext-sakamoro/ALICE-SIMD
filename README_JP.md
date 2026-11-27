@@ -63,7 +63,7 @@ assert_eq!(branchless_min(3.0, 2.0), 2.0);
 
 // 32-byte aligned buffer for SIMD loads / stores
 let mut buf = AlignedVec::<f32>::new();
-buf.push(1.0);
+assert_eq!(buf.push(1.0), Ok(())); // growth returns CapacityOverflow instead of panicking
 assert_eq!(buf.as_ptr() as usize % 32, 0);
 
 // 64-bit mask
@@ -91,7 +91,7 @@ assert_eq!(h, fnv1a(b"alice"));
 
 | モジュール | 内容 |
 |-----------|------|
-| `aligned` | `AlignedVec<T>` — SIMD のロード / ストア向けに 32 byte 境界に揃えたベクタ |
+| `aligned` | `AlignedVec<T>` — SIMD のロード / ストア向けに 32 byte 境界に揃えたベクタ 拡張は panic せず `CapacityOverflow` を返す |
 | `bitmask` | `BitMask64`、`ComparisonMask`、`SetBitIterator` — 分岐なしの set / test / blend / 反復ができる 64 bit マスク |
 | `branchless` | `select_f32`、`branchless_min` / `max` / `clamp` / `abs` / `sign` / `signum`、`is_negative` |
 | `fast_math` | 逆数、逆平方根、FMA、lerp、`fast_exp`、RMSNorm、softmax、バッチ処理、`RECIPROCALS` |

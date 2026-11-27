@@ -1,6 +1,6 @@
 [package]
 name = "alice-simd"
-version = "1.0.1"
+version = "2.0.0"
 edition = "2021"
 # measured: 1.86 rejects the `const fn` wrappers over `Vec::len` / `as_slice` (const since 1.87)
 rust-version = "1.87"

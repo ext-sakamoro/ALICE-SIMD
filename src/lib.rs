@@ -35,7 +35,7 @@
 //!
 //! // 32-byte aligned buffer for SIMD loads / stores
 //! let mut buf = AlignedVec::<f32>::new();
-//! buf.push(1.0);
+//! assert_eq!(buf.push(1.0), Ok(())); // growth returns CapacityOverflow instead of panicking
 //! assert_eq!(buf.as_ptr() as usize % 32, 0);
 //!
 //! // 64-bit mask
@@ -76,7 +76,7 @@ pub mod ffi;
 pub mod hash;
 pub mod vec3;
 
-pub use aligned::AlignedVec;
+pub use aligned::{AlignedVec, CapacityOverflow};
 pub use bitmask::{BitMask64, ComparisonMask, SetBitIterator};
 pub use branchless::{
     branchless_abs, branchless_clamp, branchless_max, branchless_min, select_f32,

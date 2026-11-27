@@ -8,6 +8,11 @@
 //!
 //! Zero-sized elements never allocate. Converting to or from a `Vec<T>` copies
 //! the elements, because a `Vec` frees with the element's own alignment.
+//!
+//! Growth never panics: a capacity whose byte size cannot be laid out (more
+//! than `isize::MAX` bytes once rounded to the boundary) is returned as
+//! [`CapacityOverflow`]. An allocator that cannot supply a valid layout goes
+//! to [`handle_alloc_error`], as `Vec` does.
 
 use alloc::alloc::{alloc, dealloc, handle_alloc_error, realloc, Layout};
 use alloc::vec::Vec;
@@ -18,6 +23,26 @@ use core::ptr::{self, NonNull};
 
 /// The boundary every `AlignedVec` buffer starts on (the AVX2 register width).
 pub const ALIGNED_VEC_BOUNDARY: usize = 32;
+
+/// A requested capacity is larger than any `AlignedVec<T>` can lay out.
+///
+/// Returned by every operation that grows the buffer
+/// ([`AlignedVec::push`], [`AlignedVec::reserve`],
+/// [`AlignedVec::with_capacity`], [`AlignedVec::extend_from_slice`] and the
+/// `TryFrom` conversions) when the length would pass `usize::MAX` or the
+/// byte size would pass `isize::MAX` once rounded to the boundary. The vector
+/// is left unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CapacityOverflow;
+
+impl core::fmt::Display for CapacityOverflow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("AlignedVec capacity overflow")
+    }
+}
+
+impl core::error::Error for CapacityOverflow {}
 
 /// A growable, contiguous array whose buffer starts on a 32-byte boundary.
 ///
@@ -53,28 +78,70 @@ impl<T> AlignedVec<T> {
         unsafe { NonNull::new_unchecked(ptr::without_provenance_mut::<T>(Self::ALIGN)) }
     }
 
-    fn layout(cap: usize) -> Layout {
+    /// The largest capacity whose byte size can be laid out on the boundary
+    /// (`size * cap + (ALIGN - 1) <= isize::MAX`); `usize::MAX` for a
+    /// zero-sized `T`.
+    const MAX_CAP: usize = if Self::ZST {
+        usize::MAX
+    } else {
+        (isize::MAX as usize - (Self::ALIGN - 1)) / size_of::<T>()
+    };
+
+    fn try_layout(cap: usize) -> Result<Layout, CapacityOverflow> {
         size_of::<T>()
             .checked_mul(cap)
             .and_then(|bytes| Layout::from_size_align(bytes, Self::ALIGN).ok())
-            .unwrap_or_else(|| capacity_overflow())
+            .ok_or(CapacityOverflow)
     }
 
-    /// Moves the buffer to exactly `new_cap` slots (`new_cap >= len`), keeping
-    /// the boundary; `new_cap == 0` frees it.
-    fn set_capacity(&mut self, new_cap: usize) {
-        debug_assert!(new_cap >= self.len);
+    /// The layout of a capacity this vector already holds.
+    fn held_layout(cap: usize) -> Layout {
+        debug_assert!(cap <= Self::MAX_CAP);
+        // SAFETY: only called with a capacity that was laid out before
+        // (`self.cap`, or a length no greater than it), so cap <= MAX_CAP:
+        // the size does not overflow and, rounded up to ALIGN (a power of two),
+        // stays within isize::MAX.
+        unsafe { Layout::from_size_align_unchecked(size_of::<T>() * cap, Self::ALIGN) }
+    }
+
+    /// The capacity to grow to so that `additional` more elements fit after
+    /// `len` (amortised doubling, at least 4, never past `MAX_CAP`), or `None`
+    /// when the current capacity already fits them.
+    const fn next_capacity(
+        len: usize,
+        cap: usize,
+        additional: usize,
+    ) -> Result<Option<usize>, CapacityOverflow> {
+        let Some(need) = len.checked_add(additional) else {
+            return Err(CapacityOverflow);
+        };
+        if need <= cap {
+            return Ok(None);
+        }
+        if need > Self::MAX_CAP {
+            return Err(CapacityOverflow);
+        }
+        let mut grown = cap.saturating_mul(2);
+        if grown < need {
+            grown = need;
+        }
+        if grown < 4 {
+            grown = 4;
+        }
+        if grown > Self::MAX_CAP {
+            grown = Self::MAX_CAP;
+        }
+        Ok(Some(grown))
+    }
+
+    /// Grows the buffer to exactly `new_cap` slots (`new_cap > cap`), keeping
+    /// the boundary. On `Err` nothing has changed.
+    fn set_capacity(&mut self, new_cap: usize) -> Result<(), CapacityOverflow> {
+        debug_assert!(new_cap > self.cap);
         if Self::ZST || new_cap == self.cap {
-            return;
+            return Ok(());
         }
-        if new_cap == 0 {
-            // SAFETY: cap > 0 here, so ptr came from alloc/realloc with this layout.
-            unsafe { dealloc(self.ptr.as_ptr().cast(), Self::layout(self.cap)) };
-            self.ptr = Self::dangling();
-            self.cap = 0;
-            return;
-        }
-        let new_layout = Self::layout(new_cap);
+        let new_layout = Self::try_layout(new_cap)?;
         let raw = if self.cap == 0 {
             // SAFETY: new_layout has a non-zero size (T is not zero-sized, new_cap > 0).
             unsafe { alloc(new_layout) }
@@ -84,26 +151,28 @@ impl<T> AlignedVec<T> {
             unsafe {
                 realloc(
                     self.ptr.as_ptr().cast(),
-                    Self::layout(self.cap),
+                    Self::held_layout(self.cap),
                     new_layout.size(),
                 )
             }
         };
         self.ptr = NonNull::new(raw.cast::<T>()).unwrap_or_else(|| handle_alloc_error(new_layout));
         self.cap = new_cap;
+        Ok(())
     }
 
-    /// Grows so that `additional` more elements fit (amortised doubling).
-    fn grow_for(&mut self, additional: usize) {
-        let need = self
-            .len
-            .checked_add(additional)
-            .unwrap_or_else(|| capacity_overflow());
-        if need <= self.cap {
-            return;
+    /// A vector that claims `MAX_CAP` elements and capacity but owns no
+    /// buffer, to reach the overflow paths without allocating `isize::MAX`
+    /// bytes. Never drop, read or write it: only growth (which fails before
+    /// touching memory) and `len` / `capacity` are valid. `mem::forget` it.
+    #[cfg(test)]
+    pub(crate) const fn full_without_buffer() -> Self {
+        Self {
+            ptr: Self::dangling(),
+            len: Self::MAX_CAP,
+            cap: Self::MAX_CAP,
+            _owns: PhantomData,
         }
-        let doubled = self.cap.saturating_mul(2);
-        self.set_capacity(need.max(doubled).max(4));
     }
 
     /// Creates a new, empty `AlignedVec<T>` (no allocation).
@@ -120,38 +189,74 @@ impl<T> AlignedVec<T> {
 
     /// Creates a new, empty `AlignedVec<T>` with at least `cap` capacity
     /// pre-allocated.
+    ///
+    /// # Errors
+    ///
+    /// [`CapacityOverflow`] when `cap` elements cannot be laid out.
     #[inline]
-    #[must_use]
-    pub fn with_capacity(cap: usize) -> Self {
+    pub fn with_capacity(cap: usize) -> Result<Self, CapacityOverflow> {
         let mut v = Self::new();
-        v.reserve(cap);
-        v
+        v.reserve(cap)?;
+        Ok(v)
     }
 
     /// Makes room for at least `additional` more elements without moving the
     /// buffer again.
+    ///
+    /// # Errors
+    ///
+    /// [`CapacityOverflow`] when `len + additional` elements cannot be laid
+    /// out; the vector is unchanged.
     #[inline]
-    pub fn reserve(&mut self, additional: usize) {
-        self.grow_for(additional);
+    pub fn reserve(&mut self, additional: usize) -> Result<(), CapacityOverflow> {
+        Self::next_capacity(self.len, self.cap, additional)?
+            .map_or(Ok(()), |new_cap| self.set_capacity(new_cap))
     }
 
     /// Shrinks the capacity to the length (frees the buffer when empty). The
     /// buffer stays on the boundary.
     #[inline]
     pub fn shrink_to_fit(&mut self) {
+        if Self::ZST || self.len == self.cap {
+            return;
+        }
         let len = self.len;
-        self.set_capacity(len);
+        if len == 0 {
+            // SAFETY: cap > 0 here, so ptr came from alloc/realloc with this layout.
+            unsafe { dealloc(self.ptr.as_ptr().cast(), Self::held_layout(self.cap)) };
+            self.ptr = Self::dangling();
+            self.cap = 0;
+            return;
+        }
+        let new_layout = Self::held_layout(len);
+        // SAFETY: ptr came from alloc/realloc with held_layout(cap); the new
+        // size is non-zero and smaller, and realloc keeps the alignment.
+        let raw = unsafe {
+            realloc(
+                self.ptr.as_ptr().cast(),
+                Self::held_layout(self.cap),
+                new_layout.size(),
+            )
+        };
+        self.ptr = NonNull::new(raw.cast::<T>()).unwrap_or_else(|| handle_alloc_error(new_layout));
+        self.cap = len;
     }
 
     /// Appends `val` to the end of the vector.
+    ///
+    /// # Errors
+    ///
+    /// [`CapacityOverflow`] (with `val` dropped) when one more element cannot
+    /// be laid out; the vector is unchanged.
     #[inline]
-    pub fn push(&mut self, val: T) {
+    pub fn push(&mut self, val: T) -> Result<(), CapacityOverflow> {
         if self.len == self.cap {
-            self.grow_for(1);
+            self.reserve(1)?;
         }
         // SAFETY: len < cap after growing, so the slot is inside the buffer.
         unsafe { self.ptr.as_ptr().add(self.len).write(val) };
         self.len += 1;
+        Ok(())
     }
 
     /// Returns the number of elements in the vector.
@@ -211,18 +316,48 @@ impl<T> AlignedVec<T> {
     }
 
     /// Extends the vector from a slice, cloning each element.
+    ///
+    /// # Errors
+    ///
+    /// [`CapacityOverflow`] when `len + other.len()` elements cannot be laid
+    /// out; nothing is appended.
     #[inline]
-    pub fn extend_from_slice(&mut self, other: &[T])
+    pub fn extend_from_slice(&mut self, other: &[T]) -> Result<(), CapacityOverflow>
     where
         T: Clone,
     {
-        self.reserve(other.len());
+        self.reserve(other.len())?;
+        self.append_cloned(other);
+        Ok(())
+    }
+
+    /// Appends clones of `other`; the capacity must already fit them.
+    fn append_cloned(&mut self, other: &[T])
+    where
+        T: Clone,
+    {
+        debug_assert!(self.cap - self.len >= other.len());
         for x in other {
-            // SAFETY: reserve made room; len grows one element at a time, so a
-            // panicking clone leaves only initialised elements counted.
+            // SAFETY: the caller made room; len grows one element at a time, so
+            // a panicking clone leaves only initialised elements counted.
             unsafe { self.ptr.as_ptr().add(self.len).write(x.clone()) };
             self.len += 1;
         }
+    }
+
+    /// An empty vector with exactly `cap` slots, for a capacity some vector
+    /// already holds (so it can be laid out).
+    fn with_held_capacity(cap: usize) -> Self {
+        let mut v = Self::new();
+        if Self::ZST || cap == 0 {
+            return v;
+        }
+        let layout = Self::held_layout(cap);
+        // SAFETY: layout has a non-zero size (T is not zero-sized, cap > 0).
+        let raw = unsafe { alloc(layout) };
+        v.ptr = NonNull::new(raw.cast::<T>()).unwrap_or_else(|| handle_alloc_error(layout));
+        v.cap = cap;
+        v
     }
 
     /// Truncates the vector to `len` elements.
@@ -278,26 +413,21 @@ impl<T> AlignedVec<T> {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn capacity_overflow() -> ! {
-    panic!("AlignedVec capacity overflow");
-}
-
 impl<T> Drop for AlignedVec<T> {
     fn drop(&mut self) {
         self.truncate(0);
         if !Self::ZST && self.cap != 0 {
             // SAFETY: ptr came from alloc/realloc with layout(cap).
-            unsafe { dealloc(self.ptr.as_ptr().cast(), Self::layout(self.cap)) };
+            unsafe { dealloc(self.ptr.as_ptr().cast(), Self::held_layout(self.cap)) };
         }
     }
 }
 
 impl<T: Clone> Clone for AlignedVec<T> {
     fn clone(&self) -> Self {
-        let mut v = Self::with_capacity(self.len);
-        v.extend_from_slice(self.as_slice());
+        // self.len <= self.cap, a capacity this vector already holds.
+        let mut v = Self::with_held_capacity(self.len);
+        v.append_cloned(self.as_slice());
         v
     }
 }
@@ -339,14 +469,18 @@ impl<T> DerefMut for AlignedVec<T> {
     }
 }
 
-impl<T> From<Vec<T>> for AlignedVec<T> {
+impl<T> TryFrom<Vec<T>> for AlignedVec<T> {
+    type Error = CapacityOverflow;
+
     /// Moves the elements of `v` onto a new buffer on the 32-byte boundary.
     ///
     /// This copies the elements (O(n)) and frees `v`'s buffer: a `Vec`'s
     /// allocation is aligned only to `align_of::<T>()`, so it cannot be kept.
+    /// [`CapacityOverflow`] when `v.len()` elements cannot be laid out on the
+    /// boundary (`v` is dropped).
     #[inline]
-    fn from(mut v: Vec<T>) -> Self {
-        let mut out = Self::with_capacity(v.len());
+    fn try_from(mut v: Vec<T>) -> Result<Self, CapacityOverflow> {
+        let mut out = Self::with_capacity(v.len())?;
         // SAFETY: the elements are moved bitwise and v forgets them (set_len(0)),
         // so each is dropped exactly once, by out.
         unsafe {
@@ -354,16 +488,19 @@ impl<T> From<Vec<T>> for AlignedVec<T> {
             out.len = v.len();
             v.set_len(0);
         }
-        out
+        Ok(out)
     }
 }
 
-impl<T: Clone> From<&[T]> for AlignedVec<T> {
+impl<T: Clone> TryFrom<&[T]> for AlignedVec<T> {
+    type Error = CapacityOverflow;
+
+    /// Clones the elements of `s` onto a new buffer on the 32-byte boundary.
     #[inline]
-    fn from(s: &[T]) -> Self {
-        let mut out = Self::with_capacity(s.len());
-        out.extend_from_slice(s);
-        out
+    fn try_from(s: &[T]) -> Result<Self, CapacityOverflow> {
+        let mut out = Self::with_capacity(s.len())?;
+        out.append_cloned(s);
+        Ok(out)
     }
 }
 
@@ -436,7 +573,7 @@ mod tests {
 
     #[test]
     fn test_with_capacity_reserves() {
-        let v: AlignedVec<f32> = AlignedVec::with_capacity(64);
+        let v: AlignedVec<f32> = AlignedVec::with_capacity(64).unwrap();
         assert!(v.is_empty());
         assert!(v.capacity() >= 64);
     }
@@ -444,24 +581,24 @@ mod tests {
     #[test]
     fn test_push_increases_len() {
         let mut v: AlignedVec<f32> = AlignedVec::new();
-        v.push(1.0_f32);
-        v.push(2.0_f32);
-        v.push(3.0_f32);
+        v.push(1.0_f32).unwrap();
+        v.push(2.0_f32).unwrap();
+        v.push(3.0_f32).unwrap();
         assert_eq!(v.len(), 3);
     }
 
     #[test]
     fn test_as_slice_values() {
         let mut v: AlignedVec<f32> = AlignedVec::new();
-        v.push(10.0_f32);
-        v.push(20.0_f32);
+        v.push(10.0_f32).unwrap();
+        v.push(20.0_f32).unwrap();
         assert_eq!(v.as_slice(), &[10.0_f32, 20.0_f32]);
     }
 
     #[test]
     fn test_as_mut_slice() {
         let mut v: AlignedVec<f32> = AlignedVec::new();
-        v.push(1.0_f32);
+        v.push(1.0_f32).unwrap();
         v.as_mut_slice()[0] = 99.0_f32;
         assert_eq!(v[0], 99.0_f32);
     }
@@ -469,8 +606,8 @@ mod tests {
     #[test]
     fn test_clear_resets_len() {
         let mut v: AlignedVec<i32> = AlignedVec::new();
-        v.push(1);
-        v.push(2);
+        v.push(1).unwrap();
+        v.push(2).unwrap();
         let old_cap = v.capacity();
         v.clear();
         assert!(v.is_empty());
@@ -487,7 +624,7 @@ mod tests {
     fn test_i32_push_and_index() {
         let mut v: AlignedVec<i32> = AlignedVec::new();
         for i in 0..8_i32 {
-            v.push(i);
+            v.push(i).unwrap();
         }
         assert_eq!(v[4], 4);
         assert_eq!(v.len(), 8);
@@ -496,15 +633,15 @@ mod tests {
     #[test]
     fn test_u8_type() {
         let mut v: AlignedVec<u8> = AlignedVec::new();
-        v.push(255_u8);
+        v.push(255_u8).unwrap();
         assert_eq!(v[0], 255_u8);
     }
 
     #[test]
     fn test_pop_returns_last() {
         let mut v: AlignedVec<f32> = AlignedVec::new();
-        v.push(1.0_f32);
-        v.push(2.0_f32);
+        v.push(1.0_f32).unwrap();
+        v.push(2.0_f32).unwrap();
         assert_eq!(v.pop(), Some(2.0_f32));
         assert_eq!(v.len(), 1);
     }
@@ -518,14 +655,14 @@ mod tests {
     #[test]
     fn test_extend_from_slice() {
         let mut v: AlignedVec<f32> = AlignedVec::new();
-        v.extend_from_slice(&[1.0_f32, 2.0, 3.0]);
+        v.extend_from_slice(&[1.0_f32, 2.0, 3.0]).unwrap();
         assert_eq!(v.len(), 3);
         assert_eq!(v.as_slice(), &[1.0_f32, 2.0, 3.0]);
     }
 
     #[test]
     fn test_truncate() {
-        let mut v: AlignedVec<i32> = AlignedVec::from(vec![1, 2, 3, 4, 5]);
+        let mut v: AlignedVec<i32> = AlignedVec::try_from(vec![1, 2, 3, 4, 5]).unwrap();
         v.truncate(3);
         assert_eq!(v.len(), 3);
         assert_eq!(v[2], 3);
@@ -535,7 +672,7 @@ mod tests {
     fn test_deref_iter() {
         let mut v: AlignedVec<i32> = AlignedVec::new();
         for i in 0..4_i32 {
-            v.push(i);
+            v.push(i).unwrap();
         }
         let sum: i32 = v.iter().sum();
         assert_eq!(sum, 6);
@@ -544,14 +681,14 @@ mod tests {
     #[test]
     fn test_from_vec() {
         let src = alloc::vec![1.0_f32, 2.0, 3.0];
-        let v: AlignedVec<f32> = AlignedVec::from(src);
+        let v: AlignedVec<f32> = AlignedVec::try_from(src).unwrap();
         assert_eq!(v.len(), 3);
     }
 
     #[test]
     fn test_into_vec() {
         let mut v: AlignedVec<u32> = AlignedVec::new();
-        v.push(42_u32);
+        v.push(42_u32).unwrap();
         let inner = v.into_vec();
         assert_eq!(inner, alloc::vec![42_u32]);
     }
@@ -582,10 +719,10 @@ mod boundary {
     #[test]
     fn with_capacity_is_on_the_boundary_for_every_capacity() {
         for cap in 0..=300usize {
-            let v: AlignedVec<f32> = AlignedVec::with_capacity(cap);
+            let v: AlignedVec<f32> = AlignedVec::with_capacity(cap).unwrap();
             assert!(on_boundary(&v), "f32 cap {cap}: {:p}", v.as_ptr());
             assert!(v.capacity() >= cap);
-            let b: AlignedVec<u8> = AlignedVec::with_capacity(cap);
+            let b: AlignedVec<u8> = AlignedVec::with_capacity(cap).unwrap();
             assert!(on_boundary(&b), "u8 cap {cap}: {:p}", b.as_ptr());
         }
     }
@@ -595,7 +732,7 @@ mod boundary {
         let mut v: AlignedVec<f32> = AlignedVec::new();
         assert!(on_boundary(&v), "empty");
         for i in 0..2000u16 {
-            v.push(f32::from(i));
+            v.push(f32::from(i)).unwrap();
             assert!(on_boundary(&v), "after push {i}: {:p}", v.as_ptr());
         }
         for (i, x) in (0u16..).zip(v.iter()) {
@@ -609,10 +746,10 @@ mod boundary {
         let mut model: Vec<u8> = Vec::new();
         for round in 0..50u8 {
             let extra = usize::from(round) * 7 + 1;
-            v.reserve(extra);
+            v.reserve(extra).unwrap();
             assert!(on_boundary(&v), "reserve round {round}");
             assert!(v.capacity() >= v.len() + extra);
-            v.extend_from_slice(&[round; 13]);
+            v.extend_from_slice(&[round; 13]).unwrap();
             model.extend_from_slice(&[round; 13]);
             assert!(on_boundary(&v), "extend round {round}");
             if round % 5 == 4 {
@@ -634,10 +771,10 @@ mod boundary {
     #[test]
     fn conversions_and_clone_land_on_the_boundary() {
         let src: Vec<f32> = (0u16..37).map(f32::from).collect();
-        let a = AlignedVec::from(src.clone());
+        let a = AlignedVec::try_from(src.clone()).unwrap();
         assert!(on_boundary(&a));
         assert_eq!(a.as_slice(), src.as_slice());
-        let b = AlignedVec::from(&src[..]);
+        let b = AlignedVec::try_from(&src[..]).unwrap();
         assert!(on_boundary(&b));
         let c = a.clone();
         assert!(on_boundary(&c));
@@ -655,7 +792,7 @@ mod boundary {
     fn an_element_aligned_beyond_32_keeps_its_own_alignment() {
         let mut v: AlignedVec<Wide> = AlignedVec::new();
         for i in 0..100u8 {
-            v.push(Wide(i));
+            v.push(Wide(i)).unwrap();
             assert!((v.as_ptr() as usize).is_multiple_of(64), "Wide push {i}");
         }
         assert_eq!(v[99], Wide(99));
@@ -667,7 +804,7 @@ mod boundary {
         let mut v: AlignedVec<()> = AlignedVec::new();
         assert_eq!(v.capacity(), usize::MAX);
         for _ in 0..1000 {
-            v.push(());
+            v.push(()).unwrap();
         }
         assert_eq!(v.len(), 1000);
         assert_eq!(v.capacity(), usize::MAX);
@@ -677,7 +814,10 @@ mod boundary {
         v.shrink_to_fit();
         assert_eq!(v.len(), 999);
         assert_eq!(v.capacity(), usize::MAX);
-        assert_eq!(AlignedVec::<()>::with_capacity(5).capacity(), usize::MAX);
+        assert_eq!(
+            AlignedVec::<()>::with_capacity(5).unwrap().capacity(),
+            usize::MAX
+        );
     }
 
     #[test]
@@ -687,7 +827,7 @@ mod boundary {
         {
             let mut v: AlignedVec<Rc<()>> = AlignedVec::new();
             for _ in 0..100 {
-                v.push(Rc::clone(&tracker));
+                v.push(Rc::clone(&tracker)).unwrap();
             }
             v.truncate(40);
             assert_eq!(Rc::strong_count(&tracker), 41);
@@ -698,11 +838,166 @@ mod boundary {
             drop(w);
             v.clear();
             assert_eq!(Rc::strong_count(&tracker), 1);
-            v.push(Rc::clone(&tracker));
+            v.push(Rc::clone(&tracker)).unwrap();
             let back = v.into_vec();
             assert_eq!(Rc::strong_count(&tracker), 2);
             drop(back);
         }
         assert_eq!(Rc::strong_count(&tracker), 1);
+    }
+}
+
+/// Every growth path returns `CapacityOverflow` instead of panicking, leaves
+/// the vector unchanged, and the cap it grows to never passes the largest
+/// layout `Layout::from_size_align` accepts on the boundary.
+#[cfg(test)]
+mod overflow {
+    use super::{AlignedVec, CapacityOverflow, ALIGNED_VEC_BOUNDARY};
+    use alloc::vec;
+    use core::alloc::Layout;
+    use core::mem::{forget, size_of};
+
+    #[repr(align(64))]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Wide(u8);
+
+    /// oracle: `Layout::from_size_align` itself (size rounded up to the
+    /// alignment must not pass `isize::MAX`), not `MAX_CAP`'s formula.
+    fn layout_ok<T>(cap: usize, align: usize) -> bool {
+        size_of::<T>()
+            .checked_mul(cap)
+            .is_some_and(|bytes| Layout::from_size_align(bytes, align).is_ok())
+    }
+
+    #[test]
+    fn max_cap_is_the_largest_capacity_the_layout_accepts() {
+        let u8_max = AlignedVec::<u8>::MAX_CAP;
+        assert!(layout_ok::<u8>(u8_max, ALIGNED_VEC_BOUNDARY));
+        assert!(!layout_ok::<u8>(u8_max + 1, ALIGNED_VEC_BOUNDARY));
+        let f32_max = AlignedVec::<f32>::MAX_CAP;
+        assert!(layout_ok::<f32>(f32_max, ALIGNED_VEC_BOUNDARY));
+        assert!(!layout_ok::<f32>(f32_max + 1, ALIGNED_VEC_BOUNDARY));
+        let wide_max = AlignedVec::<Wide>::MAX_CAP;
+        assert!(layout_ok::<Wide>(wide_max, 64));
+        assert!(!layout_ok::<Wide>(wide_max + 1, 64));
+        assert_eq!(AlignedVec::<()>::MAX_CAP, usize::MAX);
+        assert!(AlignedVec::<u8>::try_layout(u8_max).is_ok());
+        assert_eq!(
+            AlignedVec::<u8>::try_layout(u8_max + 1),
+            Err(CapacityOverflow)
+        );
+    }
+
+    #[test]
+    fn with_capacity_usize_max_is_an_error() {
+        assert_eq!(
+            AlignedVec::<f32>::with_capacity(usize::MAX),
+            Err(CapacityOverflow)
+        );
+        assert_eq!(
+            AlignedVec::<u8>::with_capacity(usize::MAX),
+            Err(CapacityOverflow)
+        );
+        assert_eq!(
+            AlignedVec::<Wide>::with_capacity(usize::MAX),
+            Err(CapacityOverflow)
+        );
+        let one_past = AlignedVec::<u8>::MAX_CAP + 1;
+        assert_eq!(
+            AlignedVec::<u8>::with_capacity(one_past),
+            Err(CapacityOverflow)
+        );
+        // zero-sized elements never lay out a buffer: any capacity fits
+        assert_eq!(
+            AlignedVec::<()>::with_capacity(usize::MAX).map(|v| v.capacity()),
+            Ok(usize::MAX)
+        );
+    }
+
+    #[test]
+    fn reserve_huge_is_an_error_and_leaves_the_vector_unchanged() {
+        let mut v = AlignedVec::<f32>::new();
+        v.extend_from_slice(&[1.0, 2.0, 3.0]).unwrap();
+        let (ptr, len, cap) = (v.as_ptr(), v.len(), v.capacity());
+        for extra in [usize::MAX, usize::MAX - 2, AlignedVec::<f32>::MAX_CAP] {
+            assert_eq!(v.reserve(extra), Err(CapacityOverflow), "reserve {extra}");
+            assert_eq!((v.as_ptr(), v.len(), v.capacity()), (ptr, len, cap));
+            assert_eq!(v.as_slice(), &[1.0, 2.0, 3.0]);
+        }
+        assert_eq!(v.extend_from_slice(&[4.0]), Ok(()));
+    }
+
+    /// The wasm32 case: a byte vector near `isize::MAX` (2 GiB there) is full;
+    /// one more push cannot be laid out.
+    #[test]
+    fn push_past_the_largest_layout_is_an_error() {
+        let mut v = AlignedVec::<u8>::full_without_buffer();
+        assert_eq!(v.push(7), Err(CapacityOverflow));
+        assert_eq!(v.extend_from_slice(&[7]), Err(CapacityOverflow));
+        assert_eq!(v.reserve(1), Err(CapacityOverflow));
+        assert_eq!(
+            (v.len(), v.capacity()),
+            (AlignedVec::<u8>::MAX_CAP, AlignedVec::<u8>::MAX_CAP)
+        );
+        forget(v);
+
+        let mut w = AlignedVec::<Wide>::full_without_buffer();
+        assert_eq!(w.push(Wide(1)), Err(CapacityOverflow));
+        forget(w);
+    }
+
+    #[test]
+    fn push_past_usize_max_zero_sized_elements_is_an_error() {
+        let mut z = AlignedVec::<()>::full_without_buffer();
+        assert_eq!(z.len(), usize::MAX);
+        assert_eq!(z.push(()), Err(CapacityOverflow));
+        assert_eq!(z.len(), usize::MAX);
+        forget(z);
+    }
+
+    #[test]
+    fn next_capacity_doubles_floors_at_four_and_clamps_to_max_cap() {
+        type V = AlignedVec<u8>;
+        let max = V::MAX_CAP;
+        assert_eq!(V::next_capacity(0, 0, 1), Ok(Some(4)));
+        assert_eq!(V::next_capacity(4, 4, 1), Ok(Some(8)));
+        assert_eq!(V::next_capacity(4, 4, 100), Ok(Some(104)));
+        assert_eq!(V::next_capacity(3, 8, 5), Ok(None));
+        // doubling would pass the largest layout: clamp, do not fail
+        assert_eq!(V::next_capacity(max / 2 + 1, max / 2 + 1, 1), Ok(Some(max)));
+        assert_eq!(V::next_capacity(max - 1, max - 1, 1), Ok(Some(max)));
+        assert_eq!(V::next_capacity(max, max, 1), Err(CapacityOverflow));
+        assert_eq!(V::next_capacity(0, 0, max + 1), Err(CapacityOverflow));
+        assert_eq!(
+            V::next_capacity(usize::MAX, usize::MAX, 1),
+            Err(CapacityOverflow)
+        );
+        assert_eq!(V::next_capacity(1, 4, usize::MAX), Err(CapacityOverflow));
+    }
+
+    #[test]
+    fn conversions_and_clone_round_trip() {
+        let src = vec![1_u32, 2, 3];
+        let a = AlignedVec::try_from(src.clone()).unwrap();
+        let b = AlignedVec::try_from(&src[..]).unwrap();
+        let c = a.clone();
+        assert_eq!(a.as_slice(), &src[..]);
+        assert_eq!(b, a);
+        assert_eq!(c, a);
+        assert_eq!(c.capacity(), 3);
+        assert_eq!(c.as_ptr() as usize % ALIGNED_VEC_BOUNDARY, 0);
+        let e0 = AlignedVec::<u32>::new();
+        let empty = e0.clone();
+        assert_eq!((empty.len(), empty.capacity()), (0, 0));
+        assert_eq!(empty, e0);
+    }
+
+    #[test]
+    fn capacity_overflow_displays_and_is_an_error() {
+        extern crate std;
+        use std::string::ToString;
+        assert_eq!(CapacityOverflow.to_string(), "AlignedVec capacity overflow");
+        let e: &dyn core::error::Error = &CapacityOverflow;
+        assert!(e.source().is_none());
     }
 }

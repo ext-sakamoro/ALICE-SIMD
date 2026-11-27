@@ -24,15 +24,30 @@ pub unsafe extern "C" fn alice_aligned_vec_new() -> *mut AlignedVec<f32> {
     Box::into_raw(Box::new(AlignedVec::new()))
 }
 
+/// `alice_aligned_vec_push` の戻り値: 追加した
+pub const ALICE_ALIGNED_VEC_OK: i32 = 0;
+/// `alice_aligned_vec_push` の戻り値: `vec` が null (何もしない)
+pub const ALICE_ALIGNED_VEC_NULL: i32 = -1;
+/// `alice_aligned_vec_push` の戻り値: 容量を確保できない (`CapacityOverflow`、ベクタは変わらない)
+pub const ALICE_ALIGNED_VEC_CAPACITY_OVERFLOW: i32 = -2;
+
 /// `AlignedVec<f32>` に値を追加する。
+///
+/// 戻り値は `ALICE_ALIGNED_VEC_OK` (0) / `ALICE_ALIGNED_VEC_NULL` (-1) /
+/// `ALICE_ALIGNED_VEC_CAPACITY_OVERFLOW` (-2)。
 ///
 /// # Safety
 ///
-/// `vec` は有効なポインタであること。
+/// `vec` は null か、`alice_aligned_vec_new` が返した有効なポインタであること。
 #[no_mangle]
-pub unsafe extern "C" fn alice_aligned_vec_push(vec: *mut AlignedVec<f32>, val: f32) {
-    if !vec.is_null() {
-        (*vec).push(val);
+#[must_use]
+pub unsafe extern "C" fn alice_aligned_vec_push(vec: *mut AlignedVec<f32>, val: f32) -> i32 {
+    if vec.is_null() {
+        return ALICE_ALIGNED_VEC_NULL;
+    }
+    match (*vec).push(val) {
+        Ok(()) => ALICE_ALIGNED_VEC_OK,
+        Err(_) => ALICE_ALIGNED_VEC_CAPACITY_OVERFLOW,
     }
 }
 
@@ -211,9 +226,9 @@ mod tests {
             assert!(!vec.is_null());
             assert_eq!(alice_aligned_vec_len(vec), 0);
 
-            alice_aligned_vec_push(vec, 1.0);
-            alice_aligned_vec_push(vec, 2.0);
-            alice_aligned_vec_push(vec, 3.0);
+            assert_eq!(alice_aligned_vec_push(vec, 1.0), ALICE_ALIGNED_VEC_OK);
+            assert_eq!(alice_aligned_vec_push(vec, 2.0), ALICE_ALIGNED_VEC_OK);
+            assert_eq!(alice_aligned_vec_push(vec, 3.0), ALICE_ALIGNED_VEC_OK);
             assert_eq!(alice_aligned_vec_len(vec), 3);
             assert!(approx_eq(alice_aligned_vec_get(vec, 0), 1.0, EPS));
             assert!(approx_eq(alice_aligned_vec_get(vec, 2), 3.0, EPS));
@@ -255,13 +270,33 @@ mod tests {
     #[test]
     fn test_null_safety() {
         unsafe {
-            alice_aligned_vec_push(core::ptr::null_mut(), 1.0);
+            assert_eq!(
+                alice_aligned_vec_push(core::ptr::null_mut(), 1.0),
+                ALICE_ALIGNED_VEC_NULL
+            );
             assert_eq!(
                 alice_aligned_vec_get(core::ptr::null(), 0).to_bits(),
                 0.0_f32.to_bits()
             );
             assert_eq!(alice_aligned_vec_len(core::ptr::null()), 0);
             alice_aligned_vec_destroy(core::ptr::null_mut());
+        }
+    }
+
+    /// A vector already at the largest capacity `f32` can lay out: the C ABI
+    /// push reports `ALICE_ALIGNED_VEC_CAPACITY_OVERFLOW` and leaves it as is.
+    #[test]
+    fn test_push_capacity_overflow_is_a_status() {
+        let vec = Box::into_raw(Box::new(AlignedVec::<f32>::full_without_buffer()));
+        unsafe {
+            let len = (*vec).len();
+            assert_eq!(
+                alice_aligned_vec_push(vec, 1.0),
+                ALICE_ALIGNED_VEC_CAPACITY_OVERFLOW
+            );
+            assert_eq!((*vec).len(), len);
+            // the fake vector owns no buffer: never drop it
+            core::mem::forget(*Box::from_raw(vec));
         }
     }
 

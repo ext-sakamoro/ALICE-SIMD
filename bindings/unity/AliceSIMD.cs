@@ -19,7 +19,7 @@ namespace Alice.SIMD
 
         // AlignedVec<f32> (5)
         [DllImport(Lib)] public static extern IntPtr alice_aligned_vec_new();
-        [DllImport(Lib)] public static extern void alice_aligned_vec_push(IntPtr vec, float val);
+        [DllImport(Lib)] public static extern int alice_aligned_vec_push(IntPtr vec, float val); // 0 ok, -1 null, -2 capacity overflow
         [DllImport(Lib)] public static extern float alice_aligned_vec_get(IntPtr vec, uint idx);
         [DllImport(Lib)] public static extern uint alice_aligned_vec_len(IntPtr vec);
         [DllImport(Lib)] public static extern void alice_aligned_vec_destroy(IntPtr vec);
@@ -47,7 +47,7 @@ namespace Alice.SIMD
 
         public AliceAlignedVec() { _ptr = Native.alice_aligned_vec_new(); }
 
-        public void Push(float val) => Native.alice_aligned_vec_push(_ptr, val);
+        public int Push(float val) => Native.alice_aligned_vec_push(_ptr, val);
         public float Get(uint idx) => Native.alice_aligned_vec_get(_ptr, idx);
         public uint Len => Native.alice_aligned_vec_len(_ptr);
 

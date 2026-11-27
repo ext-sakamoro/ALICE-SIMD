@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Breaking (2.0.0)**: growing an `AlignedVec` never panics. `push`, `reserve`, `with_capacity` and `extend_from_slice` return `Result<_, CapacityOverflow>` (a new `#[non_exhaustive]` error type, re-exported at the crate root), and `From<Vec<T>>` / `From<&[T]>` become `TryFrom` with the same error. The error comes back when the length would pass `usize::MAX` or the byte size would pass `isize::MAX` once rounded to the boundary; the vector is left unchanged. Growth clamps the doubled capacity to the largest one that can be laid out instead of failing early. Allocation failure still goes to `handle_alloc_error`, as with `Vec`. `Clone` allocates the source's length, which is always valid
+- **Breaking (C ABI)**: `alice_aligned_vec_push` returns `int32_t`: `ALICE_ALIGNED_VEC_OK` (0), `ALICE_ALIGNED_VEC_NULL` (-1) or `ALICE_ALIGNED_VEC_CAPACITY_OVERFLOW` (-2). The UE5 header (`bindings/ue5/AliceSIMD.h`) and the Unity binding (`bindings/unity/AliceSIMD.cs`) return the status from `Push`
 - `AlignedVec::into_vec`, `From<Vec<T>>` and the by-value `IntoIterator` now copy the elements, O(n) (a `Vec` frees with the element's own alignment, so it cannot take over or hand over the aligned buffer); signatures unchanged, and the three docs say so. `AlignedVec::pop` is a `const fn`
 - clippy `pedantic` / `nursery` are enabled in `Cargo.toml` `[lints.clippy]`
 - `alice_bitmask_new`, `alice_bitmask_count_ones`, `alice_bitmask_and` and `alice_aligned_vec_len` are `const fn` (C ABI and behaviour unchanged)
