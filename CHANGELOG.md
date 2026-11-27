@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `AlignedVec::reserve` and `AlignedVec::shrink_to_fit` (both keep the 32-byte boundary), and the `aligned::ALIGNED_VEC_BOUNDARY` constant (32)
 - `libm` feature (optional `libm` dependency): the float routines a `no_std` build needs (`fmaf`, `sqrtf`). A build without `std` must enable it; with neither feature the crate stops with a `compile_error!` naming both
 - Tests comparing `libm::sqrtf` / `libm::fmaf` with `f32::sqrt` / `f32::mul_add` bit for bit, and the crate's `fma` / `fast_inv_sqrt` with std in both builds
 - CI: tests on aarch64 and x86_64 (Linux, macOS, Windows), `thumbv7em-none-eabihf` and `wasm32-unknown-unknown` builds, clippy pedantic + nursery, MSRV, rustdoc, benches; `security-audit.yml` (cargo audit, cargo-deny, cargo-machete, stub guard) and `deny.toml`
@@ -18,11 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `AlignedVec::into_vec`, `From<Vec<T>>` and the by-value `IntoIterator` copy the elements (a `Vec` frees with the element's own alignment, so it cannot take over the aligned buffer); signatures unchanged. `AlignedVec::pop` is a `const fn`
 - clippy `pedantic` / `nursery` are enabled in `Cargo.toml` `[lints.clippy]`
 - `alice_bitmask_new`, `alice_bitmask_count_ones`, `alice_bitmask_and` and `alice_aligned_vec_len` are `const fn` (C ABI and behaviour unchanged)
 
 ### Fixed
 
+- `AlignedVec` did not keep the 32-byte boundary its documentation and README example promise: it wrapped a `Vec<T>`, which aligns only to `align_of::<T>()` (the example's `as_ptr() % 32 == 0` assertion failed on Linux and Windows). It now allocates with a `Layout` aligned to `max(32, align_of::<T>())` and reallocates with the same layout, so every capacity and every growth keeps the boundary; zero-sized elements never allocate. `tests/aligned_boundary.rs` checks the boundary over capacities 0..=300, after each push, reserve, extend and shrink, for an element aligned to 64, and checks that every element is dropped exactly once
 - `--no-default-features` did not compile: `fast_math` called `f32::mul_add` and `f32::sqrt`, which need `std`. Without `std` they now use `libm::fmaf` / `libm::sqrtf`, which return the same bits
 - README described `fast_inv_sqrt` as the Quake III approximation on every target; since 1.0.1 only `x86_64` with SSE approximates (`rsqrtss`)
 
